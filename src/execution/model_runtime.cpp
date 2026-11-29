@@ -32,8 +32,15 @@ struct ModelRuntime::Impl {
         parts.runner = std::make_unique<ModelRunner>(*parts.network, *parts.resources,
             std::visit([](const auto &inputs) -> const InputDefinition & { return inputs->definition(); }, parts.inputs), parts.info, options.runtime_memory_bytes);
     }
-    ~Impl() {
-        backend.memory.sync();
+    ~Impl() noexcept {
+#if TTS_BACKEND_CUDA
+        // Attempt both synchronizations before releasing model storage.
+        cudaSetDevice(backend.device);
+        cudaStreamSynchronize(backend.stream);
+        cudaStreamSynchronize(backend.memory.copy_stream);
+#elif TTS_BACKEND_OPENCL
+        try { backend.memory.sync(); } catch (...) {}
+#endif
     }
 };
 ModelRuntime::ModelRuntime(const ModelLoader &loader, const ModelOptions &options,
