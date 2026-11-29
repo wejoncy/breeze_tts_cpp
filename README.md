@@ -138,24 +138,52 @@ to the first nonempty PCM entering the engine output queue, across requests that
 produced their first audio during the reporting interval.
 Keep an engine process alive to reuse weights, memory and graphs.
 
+## YuE2-3B music generation
+
+The CUDA build supports YuE2-3B music generation. Download `config.json`,
+`model.safetensors`, `qwen.tiktoken` and `yue2_generation_config.json` into
+`models/YuE2-3B`. Download the VAE's `config.json` and `model.safetensors`
+into `models/YuE2-Vae`. Both checkpoints use CC BY-NC 4.0.
+[YuE2-3B](https://huggingface.co/m-a-p/YuE2-3B) · [YuE2-Vae](https://huggingface.co/m-a-p/YuE2-Vae) · [YuE2-Vae-legacy](https://huggingface.co/m-a-p/YuE2-Vae-legacy)
+
+`group_int8` quantizes the QKV and MLP projections in both Transformer experts
+using the repository's Hadamard-128 and K128 scaling path. The VAE runs in FP32.
+The model uses the checkpoint's 32-step midpoint solver by default.
+
+For streaming in the built-in web UI, put the VAE checkpoint under
+`models/YuE2-3B/vae` and load YuE2 through the same Engine as other models.
+
+```sh
+ln -s ../YuE2-Vae models/YuE2-3B/vae
+build/tts-server --model models/YuE2-3B --context 12288 --max-batch 1 \
+  --quantization group_int8 --port 8000
+```
+
+Open http://127.0.0.1:8000/. Put the lyrics and optional style in the
+existing form. Open the score panel to import ABC, or stream a generated score
+into the editor before generating audio. With an empty score, YuE2 generates directly from the
+lyrics and style. Both paths yield 48 kHz mono PCM through the speech endpoint. The standard `tts` command also
+accepts the model directory and streams with `--stream song.pcm`.
+YuE2 uses lyrics as conditioning and can repeat, skip or add syllables.
+
 ## HTTP
 
 The standalone C++ server builds by default and needs no Python. Its speech
 protocol follows [SGLang-Omni](https://sgl-project.github.io/sglang-omni/basic_usage/tts.html):
 
 ```sh
-build/tts-server --model models/Breeze-TTS-2 --served-model-name breeze --port 8088
+build/tts-server --model models/Breeze-TTS-2 --served-model-name breeze --port 8000
 
-curl http://127.0.0.1:8088/v1/audio/speech \
+curl http://127.0.0.1:8000/v1/audio/speech \
   -H 'Content-Type: application/json' \
   -d '{"model":"breeze","input":"Hello, welcome to speech synthesis.","voice":"default"}' -o speech.wav
 
-curl -N http://127.0.0.1:8088/v1/audio/speech \
+curl -N http://127.0.0.1:8000/v1/audio/speech \
   -H 'Content-Type: application/json' \
   -d '{"input":"Hello.","stream":true,"response_format":"pcm"}' \
   | ffplay -nodisp -autoexit -f s16le -ar 24000 -ch_layout mono -i pipe:0
 
-curl http://127.0.0.1:8088/v1/audio/speech \
+curl http://127.0.0.1:8000/v1/audio/speech \
   -F 'input=Hello.' -F 'ref_audio=@reference.wav' -F 'ref_text=Exact transcript of the reference audio.' \
   -o clone.wav
 ```
@@ -169,7 +197,7 @@ $previousEncoding = $OutputEncoding
 try {
     $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
     '{"model":"breeze","input":"Hello, this is streaming speech.","stream":true,"response_format":"pcm"}' |
-        cmd.exe /d /c 'curl.exe -sS -N http://127.0.0.1:8088/v1/audio/speech -H "Content-Type: application/json" --data-binary @- | ffplay.exe -nodisp -autoexit -f s16le -ar 24000 -ch_layout mono -i pipe:0'
+        cmd.exe /d /c 'curl.exe -sS -N http://127.0.0.1:8000/v1/audio/speech -H "Content-Type: application/json" --data-binary @- | ffplay.exe -nodisp -autoexit -f s16le -ar 24000 -ch_layout mono -i pipe:0'
 } finally {
     $OutputEncoding = $previousEncoding
 }

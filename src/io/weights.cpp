@@ -71,6 +71,7 @@ void Weights::load() {
     for (const auto &upload : uploads_) {
         switch (upload.kind) {
         case Upload::Kind::Copy: copy_sources(upload.destination, upload.sources); break;
+        case Upload::Kind::View: upload.destination.copy_(upload.source_view); break;
         case Upload::Kind::Packed:
             if (upload.packed.size() != upload.destination.size())
                 throw std::invalid_argument("packed weight size does not match tensor storage");
@@ -193,6 +194,20 @@ TensorView Weights::matrix_columns(const std::string &name, const std::string &s
                         (size_t(row) * e.shape[1] + first) * bytes(e.type),
                     size_t(count) * bytes(e.type));
     return custom(name, packed.data(), e.shape[0], count, e.type);
+}
+TensorView Weights::matrix_rows(const std::string &name, const std::string &source, int first,
+                                int count) {
+    require_unique(name);
+    const auto &entry = files_.get(source);
+    if (entry.shape.size() != 2 || first < 0 || count < 1 || first > entry.shape[0] - count)
+        throw std::invalid_argument("weight row partition");
+    const auto shape = checkpoint_shape(entry);
+    const TensorView mapped(const_cast<void *>(entry.data), shape.rows, shape.cols, entry.type);
+    auto view = allocate(name, {count, shape.cols}, entry.type);
+    Upload upload{Upload::Kind::View, view};
+    upload.source_view = mapped.slice(first, count);
+    uploads_.push_back(std::move(upload));
+    return view;
 }
 size_t Weights::size() const {
     size_t total = 0;

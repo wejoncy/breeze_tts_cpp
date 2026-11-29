@@ -2,6 +2,7 @@
 #include "server/protocol.h"
 #include "web.h"
 #include "tts/engine.h"
+#include "inputs/preparation.h"
 #include "io/audio_io.h"
 #include "io/audio_speed.h"
 #include "support/log.h"
@@ -242,6 +243,8 @@ struct Server::Impl {
                                {"sample_rate", audio.sample_rate},
                                {"frame_rate", double(audio.sample_rate) / audio.samples_per_frame},
                                {"max_new_tokens", info.max_output_frames},
+                               {"capabilities", {{"music_score", bool(info.decode_tokens)},
+                                                 {"reference_audio", info.max_reference_samples > 0}}},
                                {"max_batch_texts", config.batch_max_items}});
         metadata("/v1/models", {{"object", "list"},
                                 {"data", Json::array({{{"id", config.model_name},
@@ -256,6 +259,15 @@ struct Server::Impl {
                         batch(request, response, payload);
                     else
                         speech(request, response, payload);
+                } catch (...) {
+                    auto error = api_error(std::current_exception());
+                    json_reply(response, error["error"]["code"].get<int>(), error);
+                }
+            });
+        if (info.decode_tokens)
+            http.Post("/v1/music/score", [this](const httplib::Request &request, httplib::Response &response) {
+                try {
+                    score(request, response, parse_body(request));
                 } catch (...) {
                     auto error = api_error(std::current_exception());
                     json_reply(response, error["error"]["code"].get<int>(), error);
@@ -316,17 +328,33 @@ struct Server::Impl {
     }
 
     template <class Disconnected> std::shared_ptr<Job> prepare(Json value, const std::string &uploaded,
-                                 const Disconnected &disconnected) {
+                                 const Disconnected &disconnected, std::shared_ptr<TokenStream> score_result = {}) {
         auto specification = parse_speech(value, engine.default_options());
         auto model = text_field(value, "model", 1024, config.model_name);
         if (model != config.model_name)
             throw HttpError(404, "model is not served: " + model);
+        auto abc = text_field(value, "abc", 65536);
+        auto mode = text_field(value, "cot", 16);
+        const bool has_score_input = !abc.empty() || !mode.empty() || bool(score_result);
+        if (has_score_input && !engine.model_info().decode_tokens)
+            throw std::invalid_argument("the served model does not accept a score");
+        if (score_result && (!abc.empty() || (!mode.empty() && mode != "full" && mode != "melody")))
+            throw std::invalid_argument("score generation accepts lyrics, style and cot=melody or full");
         auto job = std::make_shared<Job>(*this);
         job->speech = std::move(specification);
         job->request.options = job->speech.options;
         job->speed = std::make_unique<AudioSpeed>(audio.sample_rate, job->speech.speed);
         job->check(disconnected);
-        job->speech.input.reference = reference(value, uploaded);
+        if (has_score_input) {
+            if (!uploaded.empty() || !value.value("ref_audio", Json()).is_null() ||
+                !text_field(value, "ref_text", 65536).empty())
+                throw std::invalid_argument("provide either a score or reference audio");
+            job->speech.input.reference = std::make_shared<Reference>(
+                std::string{}, std::make_shared<MusicScore>(std::move(abc), std::move(mode),
+                                                            std::move(score_result)));
+        } else {
+            job->speech.input.reference = reference(value, uploaded);
+        }
         job->request.inputs.push_back(std::move(job->speech.input));
         return job;
     }
@@ -338,6 +366,40 @@ struct Server::Impl {
     void identity_headers(const httplib::Request &request, httplib::Response &response,
                           const std::string &id) const {
         response.set_header("X-Request-Id", request.get_header_value("X-Request-Id", id.c_str()));
+    }
+    void score(const httplib::Request &request, httplib::Response &response, const Payload &payload) {
+        auto tokens = std::make_shared<TokenStream>();
+        auto job = prepare(payload.value, payload.uploaded_audio, request.is_connection_closed, tokens);
+        start(*job, request.is_connection_closed);
+        identity_headers(request, response, job->request.request_id);
+        response.set_chunked_content_provider("text/event-stream", [this, job, tokens](size_t, httplib::DataSink &sink) {
+            auto event = [&](const Json &value) {
+                const auto bytes = "data: " + value.dump() + "\n\n";
+                return sink.write(bytes.data(), bytes.size());
+            };
+            if (!event({{"type", "score.started"}})) return false;
+            try {
+                const auto &decode = engine.model_info().decode_tokens;
+                size_t sent = 0;
+                while (!job->terminal) {
+                    job->poll(100, [&] { return !sink.is_writable(); });
+                    if (job->terminal || tokens->size() == sent) continue;
+                    const auto prefix = tokens->snapshot();
+                    if (!event({{"type", "score.partial"}, {"abc", decode(prefix)}})) return false;
+                    sent = prefix.size();
+                }
+                const auto abc = decode(tokens->snapshot());
+                if (abc.empty()) throw std::runtime_error("model returned an empty score");
+                if (!event({{"type", "score.done"}, {"abc", abc},
+                            {"finish_reason", finish_reason(job->stats)}})) return false;
+            } catch (...) {
+                auto error = api_error(std::current_exception());
+                error["type"] = "error";
+                if (!sink.is_writable() || !event(error)) return false;
+            }
+            sink.done();
+            return true;
+        }, [job](bool) {});
     }
     void speech(const httplib::Request &request, httplib::Response &response,
                 const Payload &payload) {

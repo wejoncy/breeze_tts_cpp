@@ -1,40 +1,48 @@
 #include "runtime/cuda_context.h"
 #include "ops/sampling.h"
 #include "ops/kernels/common/cuda_math.cuh"
+#include "core/tensor_storage.h"
 #include <cuda_fp16.h>
-#include <curand_kernel.h>
 #include <algorithm>
 #include <cfloat>
 #include <climits>
 #include <cmath>
+#include <curand_kernel.h>
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_radix_sort.cuh>
+#include <cub/device/device_scan.cuh>
+#include <cub/device/device_segmented_radix_sort.cuh>
 namespace tts {
-struct LogitMaximum {
-    __device__ float operator()(float a, float b) const { return fmaxf(a, b); }
-};
-// Match PyTorch's CUDA exponential_ TensorIterator mapping, including the
-// unused float4 components and the per-call Philox offset increment.
-__device__ float exponential_noise(SamplingRng random, int token, int random_threads) {
+namespace {
+// PyTorch CUDA exponential_ maps full-vocabulary ids to Philox float4 draws.
+__device__ inline float exponential_noise(SamplingRng random, int token, int random_threads) {
     curandStatePhilox4_32_10_t state;
     curand_init(random.seed, token % random_threads,
                 random.offset + uint64_t(token / (random_threads * 4)) * 4, &state);
-    float4 values = curand_uniform4(&state);
-    int component = token / random_threads % 4;
-    float uniform = component < 2 ? (component ? values.y : values.x)
-                                  : (component == 2 ? values.z : values.w);
+    const float4 values = curand_uniform4(&state);
+    const int component = token / random_threads % 4;
+    const float uniform =
+        component < 2 ? (component ? values.y : values.x) : (component == 2 ? values.z : values.w);
     return uniform >= 1.f - FLT_EPSILON / 2 ? FLT_EPSILON / 2 : -logf(uniform);
 }
+
 template <class T>
 __device__ float multinomial_score(float probability, SamplingRng random, int token, int threads) {
     return rounded<T>(probability / rounded<T>(exponential_noise(random, token, threads)));
 }
-__device__ void advance_random(SamplingRng &random, int vocabulary, int threads) {
+
+__device__ inline void advance_random(SamplingRng &random, int vocabulary, int threads) {
     random.offset += uint64_t((vocabulary - 1) / (threads * 4) + 1) * 4;
 }
-static int random_threads(const CudaContext &cuda, int vocabulary) {
-    return int(std::min((int64_t(vocabulary) + 255) / 256, int64_t(cuda.resident_threads / 256))) * 256;
+
+inline int random_threads(int resident_threads, int vocabulary) {
+    return int(std::min((int64_t(vocabulary) + 255) / 256, int64_t(resident_threads / 256))) * 256;
 }
+} // namespace
+
+struct LogitMaximum {
+    __device__ float operator()(float a, float b) const { return fmaxf(a, b); }
+};
 template <class T>
 __global__ void multinomial_kernel(const T *probabilities, int rows_stride, int vocabulary,
                                     int64_t *indices, SamplingRng *random_states, int threads) {
@@ -64,7 +72,7 @@ void ops::multinomial(TensorView probabilities, TensorView indices, TensorView r
         using T = decltype(value);
         multinomial_kernel<<<probabilities.rows, 256, 0, cuda.stream>>>(probabilities.ptr<T>(),
             probabilities.ld(), probabilities.cols, indices.ptr<int64_t>(), random_states.ptr<SamplingRng>(),
-            random_threads(cuda, probabilities.cols));
+            random_threads(cuda.resident_threads, probabilities.cols));
     };
     if (probabilities.type == Type::BF16) launch(bf16{});
     else if (probabilities.type == Type::F16) launch(__half{});
@@ -353,10 +361,311 @@ void sample( TensorView logits, SamplingLayout layout, int *codes,
         else
             sample_kernel<<<batch, 256, 0, stream>>>(logits.ptr<T>(), logits.cols, codes, rng, batch,
                 branches, cb, cfg, temp, topk, done, topp, cfg_ref, cfg_ins, penalty, seen, layout, rows,
-                random_threads(cuda, logits.cols));
+                random_threads(cuda.resident_threads, logits.cols));
     };
     if (logits.type == Type::BF16) launch(bf16{});
     else if (logits.type == Type::F16) launch(__half{});
     else launch(float{});
+}
+
+namespace {
+constexpr int threads = 256;
+
+__device__ int token_id(int candidate, ops::NucleusSampling config) {
+    return candidate ? config.first_token + candidate - 1 : config.eos_token;
+}
+
+struct TokenLogits {
+    const bf16 *values, *end;
+    int stride, end_stride;
+    bool round_probabilities;
+    __device__ float at(int row, int token) const {
+        if (end && !token) return f(end[size_t(row) * end_stride]);
+        return f(values[size_t(row) * stride + token - int(end != nullptr)]);
+    }
+};
+
+__device__ float guided_score(TokenLogits logits, const SamplingRow &request, int token) {
+    float score = logits.at(request.logits[0], token);
+    if (request.branches == 2) {
+        const float other = logits.at(request.logits[1], token);
+        score = rounded<bf16>(other + rounded<bf16>(request.cfg * rounded<bf16>(score - other)));
+    }
+    return score;
+}
+
+__device__ float scale_score(float score, float temperature, bool round_probabilities) {
+    if (temperature <= 0 || temperature == 1) return score;
+    return round_probabilities ? rounded<bf16>(score / temperature) : score / temperature;
+}
+
+__global__ void score_tokens(TokenLogits logits, int vocabulary,
+                             const SamplingRow *rows, float *scores, int *ids, int *offsets) {
+    const int row = blockIdx.y;
+    const int token = blockIdx.x * blockDim.x + threadIdx.x;
+    if (token >= vocabulary)
+        return;
+    if (token == 0) {
+        offsets[row] = row * vocabulary;
+        if (row + 1 == gridDim.y)
+            offsets[row + 1] = (row + 1) * vocabulary;
+    }
+    const auto &request = rows[row];
+    float score = -INFINITY;
+    if (request.codes && (token || *request.generated >= request.eos_min_tokens)) {
+        score =
+            scale_score(guided_score(logits, request, token), request.backbone.temperature, logits.round_probabilities);
+        if (!isfinite(score))
+            score = -INFINITY;
+    }
+    const int index = row * vocabulary + token;
+    scores[index] = score;
+    ids[index] = token;
+}
+
+__global__ void penalize_history(TokenLogits logits, float *scores, int vocabulary,
+                                 const SamplingRow *rows, int window) {
+    const int row = blockIdx.x;
+    const auto &request = rows[row];
+    if (!request.codes || request.penalty == 1)
+        return;
+    const int recent = min(*request.generated, window);
+    for (int i = int(threadIdx.x) - recent; i < 0; i += int(blockDim.x)) {
+        const int code = request.codes[i];
+        int first = -recent;
+        while (request.codes[first] != code)
+            ++first;
+        if (first != i)
+            continue;
+        int frequency = 1;
+        for (int j = i + 1; j < 0; ++j)
+            frequency += request.codes[j] == code;
+        const int token = code + 1;
+        const float alpha = logits.round_probabilities
+            ? rounded<bf16>(powf(rounded<bf16>(request.penalty), frequency))
+            : powf(request.penalty, frequency);
+        float score = guided_score(logits, request, token);
+        score = score < 0 ? score * alpha : score / alpha;
+        if (logits.round_probabilities) score = rounded<bf16>(score);
+        score = scale_score(score, request.backbone.temperature, logits.round_probabilities);
+        scores[row * vocabulary + token] = isfinite(score) ? score : -INFINITY;
+    }
+}
+
+struct AddProbability {
+    __device__ bf16 operator()(bf16 a, bf16 b) const {
+        return r<bf16>(f(a) + f(b));
+    }
+};
+
+__global__ void probabilities(const float *scores, const SamplingRow *rows, bf16 *probability,
+                              int *limits, int vocabulary) {
+    __shared__ int limit;
+    __shared__ float maximum, normalizer;
+    const int row = blockIdx.x;
+    const auto &request = rows[row];
+    scores += size_t(row) * vocabulary;
+    probability += size_t(row) * vocabulary;
+    if (!threadIdx.x) {
+        limit = 0;
+        if (request.codes && request.backbone.temperature > 0 && isfinite(scores[0])) {
+            const int valid = vocabulary - int(*request.generated < request.eos_min_tokens);
+            const int top_k = request.backbone.top_k;
+            limit = top_k ? min(top_k, valid) : valid;
+            while (limit < valid && scores[limit] == scores[limit - 1])
+                ++limit;
+            maximum = scores[0];
+            normalizer = 0;
+            for (int i = 0; i < limit; ++i)
+                normalizer += expf(scores[i] - maximum);
+        }
+        limits[row] = limit;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < vocabulary; i += blockDim.x)
+        probability[i] = r<bf16>(i < limit ? expf(scores[i] - maximum) / normalizer : 0);
+}
+
+__device__ bool in_nucleus(int rank, const bf16 *probability, const bf16 *cumulative,
+                           float cutoff, int min_candidates) {
+    return rank < min_candidates || rounded<bf16>(f(cumulative[rank]) - f(probability[rank])) <= cutoff;
+}
+
+__global__ void choose_tokens(const float *scores, const int *ids, const SamplingRow *rows,
+                              int *done, const bf16 *probability, const bf16 *cumulative,
+                              const int *limits, int vocabulary, int rng_threads,
+                              ops::NucleusSampling config) {
+    using Candidate = cub::KeyValuePair<int, float>;
+    using Select = cub::BlockReduce<Candidate, threads>;
+    __shared__ typename Select::TempStorage reduction;
+    __shared__ float normalizer;
+    const int row = blockIdx.x;
+    const auto &request = rows[row];
+    if (!request.codes) {
+        if (!threadIdx.x)
+            done[row] = 1;
+        return;
+    }
+    const size_t offset = size_t(row) * vocabulary;
+    scores += offset;
+    ids += offset;
+    probability += offset;
+    cumulative += offset;
+    int selected = isfinite(scores[0]) ? ids[0] : 0;
+    const int limit = limits[row];
+    if (limit) {
+        const float maximum = scores[0];
+        const float top_p = request.backbone.top_p;
+        const float cutoff = top_p < 1 ? rounded<bf16>(top_p) : INFINITY;
+        if (!threadIdx.x) {
+            normalizer = 0;
+            for (int i = 0; i < limit; ++i)
+                if (in_nucleus(i, probability, cumulative, cutoff, config.min_candidates))
+                    normalizer += expf(scores[i] - maximum);
+        }
+        __syncthreads();
+        const SamplingRng random = *request.rng;
+        Candidate best{INT_MAX, -INFINITY};
+        for (int i = threadIdx.x; i < limit; i += blockDim.x) {
+            if (!in_nucleus(i, probability, cumulative, cutoff, config.min_candidates))
+                continue;
+            const int token = ids[i];
+            const float mass = rounded<bf16>(expf(scores[i] - maximum) / normalizer);
+            const float key = multinomial_score<bf16>(mass, random, token_id(token, config), rng_threads);
+            best = cub::ArgMax{}(best, Candidate{token, key});
+        }
+        best = Select(reduction).Reduce(best, cub::ArgMax{});
+        if (!threadIdx.x) {
+            selected = best.key;
+            advance_random(*request.rng, config.vocabulary_size, rng_threads);
+        }
+    }
+    if (!threadIdx.x) {
+        *request.done = done[row] = selected == 0;
+        if (selected)
+            *request.codes = selected - 1;
+    }
+}
+
+__global__ void choose_float_nucleus(const float *scores, const int *ids, const SamplingRow *rows,
+                             int *done, int vocabulary, int rng_threads, ops::NucleusSampling config) {
+    using Candidate = cub::KeyValuePair<int, float>;
+    using Select = cub::BlockReduce<Candidate, threads>;
+    __shared__ typename Select::TempStorage reduction;
+    __shared__ int retained;
+    const int row = blockIdx.x;
+    const auto &request = rows[row];
+    if (!request.codes) {
+        if (!threadIdx.x) done[row] = 1;
+        return;
+    }
+    scores += size_t(row) * vocabulary;
+    ids += size_t(row) * vocabulary;
+    int selected = isfinite(scores[0]) ? ids[0] : 0;
+    if (request.backbone.temperature > 0 && isfinite(scores[0])) {
+        const float maximum = scores[0];
+        if (!threadIdx.x) {
+            const int top_k = request.backbone.top_k;
+            int limit = top_k ? min(top_k, vocabulary) : vocabulary;
+            while (limit < vocabulary && scores[limit] == scores[limit - 1]) ++limit;
+            float total = 0;
+            for (int i = 0; i < limit; ++i) total += expf(scores[i] - maximum);
+            const float cutoff = request.backbone.top_p * total;
+            float cumulative = 0;
+            retained = 0;
+            do { cumulative += expf(scores[retained++] - maximum); }
+            while (retained < limit && (retained < config.min_candidates || cumulative <= cutoff) &&
+                   isfinite(scores[retained]));
+        }
+        __syncthreads();
+        const SamplingRng random = *request.rng;
+        Candidate best{INT_MAX, -INFINITY};
+        for (int i = threadIdx.x; i < retained; i += blockDim.x) {
+            const int token = ids[i];
+            const float key = multinomial_score<float>(expf(scores[i] - maximum), random,
+                                                       token_id(token, config), rng_threads);
+            best = cub::ArgMax{}(best, Candidate{token, key});
+        }
+        best = Select(reduction).Reduce(best, cub::ArgMax{});
+        if (!threadIdx.x) {
+            selected = best.key;
+            advance_random(*request.rng, config.vocabulary_size, rng_threads);
+        }
+    }
+    if (!threadIdx.x) {
+        *request.done = done[row] = selected == 0;
+        if (selected) *request.codes = selected - 1;
+    }
+}
+} // namespace
+
+void ops::sample_nucleus(TensorView logits, TensorView eos_logits, TensorView rows, TensorView done,
+                         NucleusSampling config, bool execute) {
+    const auto &cuda = execution_context();
+    const auto stream = cuda.stream;
+    const bool separate_eos = eos_logits.numel() != 0;
+    const int batch = rows.rows;
+    const int64_t candidates = int64_t(logits.cols) + int(separate_eos);
+    if (batch < 1 || candidates < 2 || candidates > INT32_MAX / batch ||
+        config.first_token < 0 || config.eos_token < 0 || config.eos_token >= config.vocabulary_size ||
+        config.first_token + candidates - 2 >= config.vocabulary_size ||
+        config.repetition_window < 0 || config.min_candidates < 1 ||
+        logits.type != Type::BF16 || (separate_eos &&
+            (eos_logits.type != Type::BF16 || eos_logits.cols != 1 || eos_logits.rows != logits.rows)))
+        throw std::invalid_argument("invalid nucleus sampling layout");
+    const int vocabulary = int(candidates);
+    const auto scores = Tensor::scratch({batch, vocabulary}, Type::F32);
+    const auto sorted = Tensor::scratch({batch, vocabulary}, Type::F32);
+    const auto ids = Tensor::scratch({batch, vocabulary}, Type::I32);
+    const auto selected = Tensor::scratch({batch, vocabulary}, Type::I32);
+    const auto offsets = Tensor::scratch({batch + 1, 1}, Type::I32);
+    const auto probability = config.round_probabilities ? Tensor::scratch({batch, vocabulary}, Type::BF16) : TensorView{};
+    const auto cumulative = config.round_probabilities ? Tensor::scratch({batch, vocabulary}, Type::BF16) : TensorView{};
+    const auto limits = config.round_probabilities ? Tensor::scratch({batch, 1}, Type::I32) : TensorView{};
+    size_t sort_bytes = 0, scan_bytes = 0;
+    auto sort = [&](void *temporary) {
+        return cub::DeviceSegmentedRadixSort::SortPairsDescending(
+            temporary, sort_bytes, scores.ptr<float>(), sorted.ptr<float>(), ids.ptr<int>(),
+            selected.ptr<int>(), batch * vocabulary, batch, offsets.ptr<int>(),
+            offsets.ptr<int>() ? offsets.ptr<int>() + 1 : nullptr, 0, 32, stream);
+    };
+    auto scan = [&](void *temporary, int row) {
+        return cub::DeviceScan::InclusiveScan(
+            temporary, scan_bytes, probability.slice(row).ptr<bf16>(),
+            cumulative.slice(row).ptr<bf16>(), AddProbability{}, vocabulary, stream);
+    };
+    CUDA(sort(nullptr));
+    if (config.round_probabilities) CUDA(scan(nullptr, 0));
+    const size_t scratch_bytes = std::max(sort_bytes, scan_bytes);
+    if (scratch_bytes > INT32_MAX)
+        throw std::overflow_error("nucleus sampling workspace exceeds tensor limits");
+    const auto temporary = Tensor::scratch({int(scratch_bytes), 1}, Type::I8);
+    if (!execute)
+        return;
+
+    const auto *requests = rows.ptr<SamplingRow>();
+    const TokenLogits input{logits.ptr<bf16>(), eos_logits.ptr<bf16>(), logits.ld(), eos_logits.ld(), config.round_probabilities};
+    score_tokens<<<dim3((vocabulary + threads - 1) / threads, batch), threads, 0, stream>>>(
+        input, vocabulary, requests, scores.ptr<float>(), ids.ptr<int>(),
+        offsets.ptr<int>());
+    penalize_history<<<batch, threads, 0, stream>>>(input, scores.ptr<float>(), vocabulary,
+                                                    requests, config.repetition_window);
+    CUDA(sort(temporary.data));
+    if (!config.round_probabilities) {
+        choose_float_nucleus<<<batch, threads, 0, stream>>>(sorted.ptr<float>(), selected.ptr<int>(), requests,
+            done.ptr<int>(), vocabulary, random_threads(cuda.resident_threads, config.vocabulary_size), config);
+        CUDA(cudaGetLastError());
+        return;
+    }
+    probabilities<<<batch, threads, 0, stream>>>(
+        sorted.ptr<float>(), requests, probability.ptr<bf16>(), limits.ptr<int>(), vocabulary);
+    // The BF16 probability path uses the same scan precision as torch.cumsum.
+    for (int row = 0; row < batch; ++row)
+        CUDA(scan(temporary.data, row));
+    choose_tokens<<<batch, threads, 0, stream>>>(
+        sorted.ptr<float>(), selected.ptr<int>(), requests, done.ptr<int>(),
+        probability.ptr<bf16>(), cumulative.ptr<bf16>(), limits.ptr<int>(), vocabulary,
+        random_threads(cuda.resident_threads, config.vocabulary_size), config);
+    CUDA(cudaGetLastError());
 }
 } // namespace tts

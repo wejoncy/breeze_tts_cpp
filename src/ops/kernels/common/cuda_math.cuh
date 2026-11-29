@@ -14,6 +14,10 @@ template <class T> __device__ T r(float x) {
 template <class T> __device__ float rounded(float x) {
     return f(r<T>(x));
 }
+template <class T> __device__ float rms_inverse(float mean_square, float eps, bool round_inverse) {
+    const float inverse = rsqrtf(mean_square + eps);
+    return round_inverse ? rounded<T>(inverse) : inverse;
+}
 // Preserve four consecutive FMA operands while loading one aligned vector.
 template <class T> __device__ inline float4 load_four(const T *p) {
     if constexpr (std::is_same_v<T, float>) {

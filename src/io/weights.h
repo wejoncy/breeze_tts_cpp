@@ -12,12 +12,13 @@ class Weights {
     const std::vector<std::string> checkpoint_files_;
     std::unordered_map<std::string, Tensor> loaded_;
     struct Upload {
-        enum class Kind { Copy, Quantize, Packed };
+        enum class Kind { Copy, Quantize, Packed, View };
         Kind kind = Kind::Copy;
         TensorView destination;
         std::vector<std::string> sources;
         RowScaledView quantized;
         std::vector<char> packed;
+        TensorView source_view;
     };
     std::vector<Upload> uploads_;
     enum class Phase { Registering, Loading, Loaded, Sealed };
@@ -54,6 +55,8 @@ class Weights {
                          int cols, Type type);
     TensorView matrix_columns(const std::string &name, const std::string &source, int first,
                               int count);
+    TensorView matrix_rows(const std::string &name, const std::string &source, int first,
+                           int count);
     std::vector<float> host_values(const std::string &name) const;
     size_t size() const;
     const std::vector<std::string> &checkpoint_files() const {

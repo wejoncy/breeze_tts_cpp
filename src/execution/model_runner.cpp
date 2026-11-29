@@ -114,6 +114,7 @@ struct ModelRunner::Impl {
     std::vector<Cache *> prefill_rows;
     std::vector<std::vector<int16_t> *> audio_sinks;
     std::vector<Cache *> input_rows, step_rows, decode_rows;
+    std::string_view last_decode_program;
     std::vector<size_t> audio_members;
     ProgramSpec audio_execution;
     size_t audio_total = 0, readback_bytes = 0;
@@ -150,6 +151,7 @@ struct ModelRunner::Impl {
             state.input.rate.frames(state.generated, state.options.speed_factor));
     }
     int ready(const Cache &state) const {
+        if (state.input.token_output) return 0;
         const double now = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
         const auto &windows = state.input.windows;
         const int accepted = windows.ready(available(state), state.rendered, state.semantic_done, state.schedule, now);
@@ -244,6 +246,9 @@ struct ModelRunner::Impl {
             if (candidate.name == name && candidate.mode == mode) return candidate;
         throw std::invalid_argument("input definition has no matching forward program");
     }
+    std::string_view token_program(const GenerationInput &input) const {
+        return input.token_output ? input.token_output->program : definition.main_program;
+    }
     std::array<NamedTensor, 8> bindings(int rows, int lanes, bool audio = false) const {
         return {{{"sampling", samples.slice(0, rows)},
                  {"previous_codes", previous_codes.slice(0, rows)},
@@ -333,7 +338,8 @@ struct ModelRunner::Impl {
         // Token decode can be submitted while the previous audio readback still
         // owns active_audio. Token programs use their normal slot bindings.
         const std::vector<Cache *> no_audio;
-        auto state = state_bindings(description.name == definition.main_program ? no_audio : active_audio, rows);
+        auto state = state_bindings(description.mode == ForwardMode::Decode || description.name == definition.main_program
+            ? no_audio : active_audio, rows);
         state.bind(context);
         auto arguments = bindings(rows, lanes, description.name == definition.audio_program);
         auto outputs = output_views(description.outputs);
@@ -346,7 +352,7 @@ struct ModelRunner::Impl {
                     {outputs.data(), outputs.size()}, context);
         if (mode != ForwardContext::Execute) return;
         TensorInputs result(outputs.data(), outputs.size());
-        if (description.name == definition.main_program && description.mode == ForwardMode::Decode) {
+        if (description.mode == ForwardMode::Decode) {
             ops::advance_positions(done.view(rows, 1, Type::I32), nullptr, lanes, 1,
                                     caches.ptr<CacheSequence>());
         } else if (description.name == definition.audio_program) {
@@ -411,7 +417,8 @@ struct ModelRunner::Impl {
             sample.depth = {state.options.depth_do_sample ? state.options.depth_temperature : 0.f,
                 state.options.depth_top_p, state.options.depth_top_k};
             sample.generated = counts.ptr<int>() + row;
-            sample.eos_min_tokens = definition.min_tokens;
+            sample.eos_min_tokens = state.input.token_output ? state.input.token_output->min_tokens
+                                                            : definition.min_tokens;
             sample.eos_on_argmax = definition.eos_on_argmax;
             generated[row] = cursor;
             relative[row] = state.current().position_offset + std::max(0, cursor - 1);
@@ -427,16 +434,32 @@ struct ModelRunner::Impl {
         }
         token_metadata.upload();
     }
-    void sampled(const std::vector<Cache *> &rows, TensorView values) {
+    ForwardOutputs token_outputs(const std::vector<Cache *> &rows) const {
+        ForwardOutputs outputs{{{"done", done.view(int(rows.size()), 1, Type::I32)}}};
+        for (const auto *row : rows)
+            if (row->input.token_output)
+                outputs.values.push_back({"token", row->data["codes"].slice(row->generated)});
+        return outputs;
+    }
+    void sampled(const std::vector<Cache *> &rows, const SampledOutputs &outputs) {
+        const auto values = outputs.values.front().value;
         if (values.type != Type::I32 || values.numel() != rows.size())
             throw std::logic_error("sample completion does not match the forward rows");
+        size_t token_index = 1;
         for (size_t row = 0; row < rows.size(); ++row) {
             auto &state = *rows[row];
-            if (values.ptr<int>()[row]) state.semantic_done = true;
-            else if (++state.generated == state.current().max_tokens) {
+            const auto &output = state.input.token_output;
+            const auto token = output ? outputs.values.at(token_index++).value : TensorView{};
+            if (values.ptr<int>()[row]) {
                 state.semantic_done = true;
-                state.truncated = true;
+            } else {
+                if (output) output->result->append(*token.ptr<int>());
+                if (++state.generated == state.current().max_tokens) {
+                    state.semantic_done = true;
+                    state.truncated = true;
+                }
             }
+            if (output && state.semantic_done) state.finished = true;
         }
     }
     void launch_decode(const std::vector<Cache *> &decode, const std::vector<int> *cursors = nullptr) {
@@ -453,12 +476,13 @@ struct ModelRunner::Impl {
                 key_length = std::max(key_length, length + cursor);
             enabled &= state->options.use_cuda_graph;
         }
-        auto shape = runtime.shapes.select(int(decode.size()), lanes, definition.max_branches);
+        const auto &description = program(token_program(decode.front()->input), ForwardMode::Decode);
+        auto shape = runtime.shapes.select(int(decode.size()), lanes, description.input.limits.batch / capacity);
         if (!shape.first) shape = {int(decode.size()), lanes};
         map(decode, cursors);
         const int partitions = decode_plan
             ? decode_plan->select(shape.second, definition.query_heads, key_length) : 1;
-        const auto &description = program(definition.main_program, ForwardMode::Decode);
+        last_decode_program = description.name;
         runtime.execution.graphs().run(description.name.c_str(), {shape.first, shape.second, partitions}, enabled,
             [&] { invoke(description, shape.first, shape.second, partitions); });
     }
@@ -505,7 +529,7 @@ struct ModelRunner::Impl {
     }
     bool framewise(const Cache &cache) const {
         const auto &windows = cache.input.windows;
-        return framewise() && cache.input.segments.size() == 1 &&
+        return !cache.input.token_output && framewise() && cache.input.segments.size() == 1 &&
             cache.input.rate.semantic_repeat == 1 && cache.input.rate.feature_repeat == 1 &&
             cache.options.speed_factor == 1 && windows.mode != SynthesisMode::Offline &&
             windows.core == 1 && !windows.future && !windows.holdback && !windows.fade && !windows.left &&
@@ -645,6 +669,11 @@ struct ModelRunner::Impl {
             readback_bytes = Tensor::aligned(done.size()) + Tensor::aligned(pcm_bytes);
             for (auto &storage : frame_storage) storage = Buffer(readback_bytes);
         }
+        if (std::any_of(programs.begin(), programs.end(), [&](const auto &description) {
+                return description.mode == ForwardMode::Decode && description.name != definition.main_program;
+            }))
+            readback_bytes = std::max(readback_bytes,
+                Tensor::aligned(done.size()) + size_t(capacity) * Tensor::aligned(sizeof(int)));
         log::InitPhase phase("execution storage");
         size_t history_bytes_per_row = 0;
         for (const auto &history : runtime.states.layout().histories) {
@@ -701,7 +730,7 @@ struct ModelRunner::Impl {
         for (const auto &description : programs) {
             if (description.replay == ProgramSpec::Replay::Cache) {
                 for (int rows : runtime.shapes.rows())
-                    for (int branches = 1; branches <= definition.max_branches; ++branches)
+                    for (int branches = 1; branches <= description.input.limits.batch / capacity; ++branches)
                         for (int partitions : decode_plan
                                 ? decode_plan->graph_splits(rows * branches, definition.query_heads)
                                 : std::vector<int>{1})
@@ -945,7 +974,7 @@ void ModelRunner::commit(const SampledOutputs &sampled) {
     TensorInputs values(sampled.values.data(), sampled.values.size());
     switch (i.phase) {
     case Impl::Phase::Prefill:
-        i.sampled(i.input_rows, values["done"]);
+        i.sampled(i.input_rows, sampled);
         for (auto *state : i.input_rows) state->is_prefilled = true;
         i.input_arena.reset();
         // Return completed prefills to Scheduler before starting another model
@@ -954,7 +983,7 @@ void ModelRunner::commit(const SampledOutputs &sampled) {
             [](const auto *state) { return !state->is_prefilled && !state->finished; })) i.phase = Impl::Phase::Finish;
         break;
     case Impl::Phase::Decode:
-        i.sampled(i.decode_rows, values["done"]);
+        i.sampled(i.decode_rows, sampled);
         i.phase = Impl::Phase::Audio;
         break;
     case Impl::Phase::Audio: commit_audio(sampled); break;
@@ -1103,7 +1132,8 @@ ResourceRequirements ModelRunner::requirements(const RequestPlan &plan) const {
         int maximum = 0;
         for (const auto &segment : input.segments) {
             maximum = std::max(maximum, implementation.runtime.kv.required_pages(segment.capacities));
-            ProgramSpec description{implementation.definition.main_program, segment.input, {"hidden_states", "logits", "done"}};
+            ProgramSpec description{std::string(implementation.token_program(input)), segment.input,
+                                    {"hidden_states", "logits", "done"}};
             workspace = std::max(workspace, implementation.workspace(description, ForwardContext::Plan));
         }
         pages.push_back(maximum);
@@ -1132,11 +1162,13 @@ ForwardOutputs ModelRunner::prefill_forward(const std::vector<Cache *> &requests
     for (auto *request : requests) {
         auto &state = *request;
         if (state.is_prefilled || state.finished) continue;
+        if (!rows.empty() && implementation.token_program(state.input) !=
+            implementation.token_program(rows.front()->input)) continue;
         rows.push_back(&state);
         sources.push_back(&state.current().input);
     }
     if (rows.empty()) return {};
-    auto program = implementation.pack(implementation.definition.main_program,
+    auto program = implementation.pack(implementation.token_program(rows.front()->input),
         {"hidden_states", "logits", "done"}, {sources.data(), sources.size()},
         size_t(implementation.runtime.kv.block_stride()) * sizeof(int));
     rows.resize(program.count);
@@ -1164,7 +1196,7 @@ ForwardOutputs ModelRunner::prefill_forward(const std::vector<Cache *> &requests
     run_forward(implementation.network, program.description.name, packed, {arguments.data(), arguments.size()},
                 {outputs.data(), outputs.size()}, context);
     implementation.input_rows = std::move(rows);
-    return {{{"done", implementation.done.view(int(implementation.input_rows.size()), 1, Type::I32)}}};
+    return implementation.token_outputs(implementation.input_rows);
 }
 ForwardOutputs ModelRunner::decode_forward() {
     auto &implementation = *impl_;
@@ -1197,9 +1229,18 @@ ForwardOutputs ModelRunner::decode_forward() {
             return frame_outputs();
         }
     }
-    if (!decode.empty()) implementation.launch_decode(decode);
+    if (!decode.empty()) {
+        auto selected = std::find_if(decode.begin(), decode.end(), [&](const auto *row) {
+            return implementation.token_program(row->input) != implementation.last_decode_program;
+        });
+        const auto name = implementation.token_program((selected == decode.end() ? decode.front() : *selected)->input);
+        decode.erase(std::remove_if(decode.begin(), decode.end(), [&](const auto *row) {
+            return implementation.token_program(row->input) != name;
+        }), decode.end());
+        implementation.launch_decode(decode);
+    }
     if (decode.empty()) { implementation.phase = Impl::Phase::Audio; return forward(); }
-    return {{{"done", implementation.done.view(int(decode.size()), 1, Type::I32)}}};
+    return implementation.token_outputs(decode);
 }
 ForwardOutputs ModelRunner::frame_outputs() const {
     const auto &i = *impl_;

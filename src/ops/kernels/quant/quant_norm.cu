@@ -1,4 +1,5 @@
 #include "ops/kernels/quant/quant_norm.h"
+#include "ops/kernels/common/cuda_math.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cfloat>
@@ -15,7 +16,8 @@ template <int Threads, int Vec, bool Add, Type Storage = Type::FP8, class T = bf
           bool Transformed = false>
 __global__ void residual_rms_quantize(T *x, const T *update, const T *weight, const T *update_scale,
                                       unsigned char *out, float *scales, int cols, float eps,
-                                      bool gemma, int rows, int group_size, int rotation_size = 0) {
+                                      bool gemma, int rows, int group_size, int rotation_size,
+                                      bool round_inverse) {
     constexpr int Items = (2048 + Threads * Vec - 1) / (Threads * Vec);
     using Pack = quant_device::ValuePack<T, Vec>;
     using Math = quant_device::Packed16<T>;
@@ -64,7 +66,8 @@ __global__ void residual_rms_quantize(T *x, const T *update, const T *weight, co
 #pragma unroll
     for (int p = 0; p < Threads / 32; ++p)
         total += partial[p];
-    float inv_norm = rsqrtf(total / cols + eps), amax = 0;
+    const float inv_norm = rms_inverse<T>(total / cols, eps, round_inverse);
+    float amax = 0;
 #pragma unroll
     for (int j = 0; j < Items; ++j) {
         int c = (threadIdx.x + j * Threads) * Vec;
@@ -129,18 +132,20 @@ using bf16 = __nv_bfloat16;
 template <Type Storage, class T>
 void launch(T *residual, const T *update, const T *weight, const T *update_scale,
             unsigned char *values, float *scales, int rows, int width, float epsilon, bool gemma,
-            int group_size, int rotation_size, cudaStream_t stream) {
+            int group_size, int rotation_size, bool round_inverse, cudaStream_t stream) {
     // Keep optional transforms out of the row-scaled kernel's register budget.
     auto execute = [&](auto transformation) {
         constexpr bool Transformed = decltype(transformation)::value;
         if (update)
             norm_kernels::residual_rms_quantize<256, 8, true, Storage, T, Transformed>
                 <<<rows, 256, 0, stream>>>(residual, update, weight, update_scale, values, scales,
-                                           width, epsilon, gemma, rows, group_size, rotation_size);
+                                           width, epsilon, gemma, rows, group_size, rotation_size,
+                                           round_inverse);
         else
             norm_kernels::residual_rms_quantize<256, 8, false, Storage, T, Transformed>
                 <<<rows, 256, 0, stream>>>(residual, update, weight, update_scale, values, scales,
-                                           width, epsilon, gemma, rows, group_size, rotation_size);
+                                           width, epsilon, gemma, rows, group_size, rotation_size,
+                                           round_inverse);
     };
     if (group_size || rotation_size)
         execute(std::true_type{});
@@ -150,22 +155,22 @@ void launch(T *residual, const T *update, const T *weight, const T *update_scale
 template <class T>
 void launch_format(Type format, TensorView residual, TensorView update, TensorView weight,
                    TensorView update_scale, RowScaledView output, float epsilon, bool gemma,
-                   cudaStream_t stream) {
+                   bool round_inverse, cudaStream_t stream) {
     if (format == Type::I8)
         launch<Type::I8>(residual.ptr<T>(), update.ptr<T>(), weight.ptr<T>(), update_scale.ptr<T>(),
                          output.values.ptr<unsigned char>(), output.scales.ptr<float>(),
                          residual.rows, residual.cols, epsilon, gemma, output.group_size,
-                         output.rotation_size, stream);
+                         output.rotation_size, round_inverse, stream);
     else
         launch<Type::FP8>(residual.ptr<T>(), update.ptr<T>(), weight.ptr<T>(),
                           update_scale.ptr<T>(), output.values.ptr<unsigned char>(),
                           output.scales.ptr<float>(), residual.rows, residual.cols, epsilon, gemma,
-                          output.group_size, output.rotation_size, stream);
+                          output.group_size, output.rotation_size, round_inverse, stream);
 }
 } // namespace
 void launch_quantized_norm(TensorView residual, TensorView update, TensorView weight,
                            RowScaledView output, float epsilon, bool gemma, TensorView update_scale,
-                           cudaStream_t stream) {
+                           bool round_inverse, cudaStream_t stream) {
     output.validate();
     if ((residual.type != Type::BF16 && residual.type != Type::F16) || !residual.data ||
         !weight.data || !output.values.data || !output.scales.data || !residual.dense() ||
@@ -180,9 +185,9 @@ void launch_quantized_norm(TensorView residual, TensorView update, TensorView we
         throw std::invalid_argument("quantized RMS shape/type mismatch");
     if (residual.type == Type::F16)
         launch_format<__half>(output.values.type, residual, update, weight, update_scale, output,
-                              epsilon, gemma, stream);
+                              epsilon, gemma, round_inverse, stream);
     else
         launch_format<bf16>(output.values.type, residual, update, weight, update_scale, output,
-                            epsilon, gemma, stream);
+                            epsilon, gemma, round_inverse, stream);
 }
 } // namespace tts

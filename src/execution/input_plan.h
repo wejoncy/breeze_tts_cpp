@@ -4,8 +4,10 @@
 #include "core/tensor_storage.h"
 #include "core/synthesis_windows.h"
 #include "core/sequence_rate.h"
+#include <atomic>
 #include <exception>
 #include <map>
+#include <optional>
 
 namespace tts {
 using HostResults = std::map<std::string, Tensor, std::less<>>;
@@ -30,11 +32,37 @@ struct GenerationSegment {
     int max_tokens = 0, position_offset = 0;
     uint64_t seed = 0;
 };
+// The runner writes once per position. A reader can snapshot the published prefix.
+class TokenStream {
+    std::vector<int> tokens_;
+    std::atomic<std::size_t> count_{0};
+
+  public:
+    void prepare(std::size_t capacity) { tokens_.resize(capacity); }
+    void append(int token) {
+        const auto count = count_.load(std::memory_order_relaxed);
+        tokens_.at(count) = token;
+        count_.store(count + 1, std::memory_order_release);
+    }
+    std::size_t size() const { return count_.load(std::memory_order_acquire); }
+    std::vector<int> snapshot() const {
+        const auto count = size();
+        if (!count) return {};
+        return {tokens_.begin(), tokens_.begin() + count};
+    }
+};
+
 struct GenerationInput {
+    struct TokenOutput {
+        std::string program;
+        int min_tokens;
+        std::shared_ptr<TokenStream> result;
+    };
     std::vector<GenerationSegment> segments;
     SynthesisWindows windows;
     SequenceRate rate{1, 1};
     int pause_frames = 0;
+    std::optional<TokenOutput> token_output;
 };
 // CPU-owned model input, transferred once from Engine to Runner. Its model
 // defines token layout, auxiliary features and validation; Engine passes it through unchanged.

@@ -213,7 +213,8 @@ void grouped_matmul(TensorView x, TensorView w, TensorView y, int groups) {
         matmul(x.columns(g * in_per, in_per), w.slice(g * out_per, out_per), y.columns(g * out_per, out_per));
 }
 
-void norm(TensorView x, TensorView w, TensorView y, float eps, bool gemma, TensorView bias) {
+void norm(TensorView x, TensorView w, TensorView y, float eps, bool gemma, TensorView bias, bool round_inverse) {
+    if (round_inverse) throw std::invalid_argument("rounded RMS inverse is only available on CUDA");
     auto &ctx = execution_context(x, {w, y, bias});
     const size_t wg = ctx.wg_size(OpenClKernelId::Norm, 256, 64);
     auto k = ctx.kernel(OpenClKernelId::Norm);
@@ -225,7 +226,8 @@ void norm(TensorView x, TensorView w, TensorView y, float eps, bool gemma, Tenso
 }
 
 void residual_norm(TensorView x, TensorView update, TensorView w, TensorView out,
-                   float eps, TensorView scale, bool gemma) {
+                   float eps, TensorView scale, bool gemma, bool round_inverse) {
+    if (round_inverse) throw std::invalid_argument("rounded RMS inverse is only available on CUDA");
     auto &ctx = execution_context(x, {update, w, out, scale});
     const size_t wg = ctx.wg_size(OpenClKernelId::ResidualNorm, 256, 64);
     auto k = ctx.kernel(OpenClKernelId::ResidualNorm);
@@ -239,7 +241,8 @@ void residual_norm(TensorView x, TensorView update, TensorView w, TensorView out
 }
 
 void residual_norm_last(TensorView x, TensorView update, TensorView w, TensorView out,
-                        const int *ends, float eps) {
+                        const int *ends, float eps, bool round_inverse) {
+    if (round_inverse) throw std::invalid_argument("rounded RMS inverse is only available on CUDA");
     auto &ctx = execution_context(x, {update, w, out});
     const size_t wg = ctx.wg_size(OpenClKernelId::ResidualNorm, 256, 64);
     auto k = ctx.kernel(OpenClKernelId::ResidualNorm);
@@ -253,7 +256,8 @@ void residual_norm_last(TensorView x, TensorView update, TensorView w, TensorVie
 }
 
 void quantized_norm(TensorView x, TensorView update, TensorView w, RowScaledView out,
-                    float eps, bool gemma, TensorView scale) {
+                    float eps, bool gemma, TensorView scale, bool round_inverse) {
+    if (round_inverse) throw std::invalid_argument("rounded RMS inverse is only available on CUDA");
     auto &ctx = execution_context(x, {update, w, out.values, out.scales, scale});
     if (out.values.type != Type::I8)
         throw std::invalid_argument("OpenCL backend supports INT8 quantization only");
@@ -342,7 +346,8 @@ void write_qkv(TensorView in, TensorView q, TensorView k_t, TensorView v_t, cons
                int batch, int time, int slot, int cap, int nh, int nk, int dim,
                TensorView qn, TensorView kn, float eps, bool gemma, TensorView rope,
                int fixed_position, const SequenceLayout *packed, CacheLayout cache,
-               TensorView bias) {
+               TensorView bias, bool round_inverse) {
+    if (round_inverse) throw std::invalid_argument("rounded RMS inverse is only available on CUDA");
     auto &ctx = execution_context(in);
     const int total_rows = packed ? packed->rows : (batch * time);
     if (total_rows <= 0) return;

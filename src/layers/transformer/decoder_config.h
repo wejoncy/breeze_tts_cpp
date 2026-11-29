@@ -16,5 +16,6 @@ struct TransformerConfig {
     float rope_low_wave = 0, rope_high_wave = 0;
     std::vector<bool> full_attention;
     Quantization quantization = Quantization::None;
+    bool round_rms_inverse = false;
 };
 } // namespace tts

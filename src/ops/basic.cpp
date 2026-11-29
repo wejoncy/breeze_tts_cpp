@@ -52,9 +52,10 @@ void prepare_quantized(TensorView weight, int rows, int output_channels, int inp
     quantized.prepare_finish(rows, output_channels, input_channels, type, epilogue, groups);
 }
 void quantized_norm(TensorView input, TensorView update, TensorView weight, RowScaledView output,
-                      float epsilon, bool gemma, TensorView scale) {
+                      float epsilon, bool gemma, TensorView scale, bool round_inverse) {
     const auto stream = execution_context(input, {update, weight, output.values, output.scales, scale}).stream;
-    launch_quantized_norm(input, update, weight, output, epsilon, gemma, scale, stream);
+    launch_quantized_norm(input, update, weight, output, epsilon, gemma, scale, round_inverse,
+                          stream);
 }
 void quantized_gated(TensorView input, RowScaledView output, int kind) {
     const auto &context = execution_context(input, {output.values, output.scales});

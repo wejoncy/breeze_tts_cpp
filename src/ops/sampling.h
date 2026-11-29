@@ -26,6 +26,16 @@ struct SamplingRow {
     int eos_min_tokens = 0;
     bool eos_on_argmax = false;
 };
+namespace ops {
+struct NucleusSampling {
+    int vocabulary_size, first_token, eos_token, repetition_window, min_candidates;
+    bool round_probabilities;
+};
+// Candidate zero is EOS. Other candidates are returned as zero-based local IDs.
+// The vocabulary mapping keeps the Philox draws indexed by the original token IDs.
+void sample_nucleus(TensorView logits, TensorView eos_logits, TensorView rows, TensorView done,
+                    NucleusSampling, bool execute);
+}
 struct SamplingLayout {
     int codebooks, entries, eos;
 };

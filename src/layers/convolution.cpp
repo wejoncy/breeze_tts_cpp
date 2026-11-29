@@ -6,7 +6,12 @@
 namespace tts {
 TensorView load_convolution_weight(Weights &weights, const std::string &name, bool transpose,
                                    int groups, int phases) {
-    const auto &entry = weights.entry(name + ".weight");
+    return pack_convolution_weight(weights, name, weights.entry(name + ".weight"), transpose,
+                                   groups, phases);
+}
+TensorView pack_convolution_weight(Weights &weights, const std::string &name,
+                                   const SafeTensors::Entry &entry, bool transpose,
+                                   int groups, int phases) {
     const auto &shape = entry.shape;
     if (shape.size() != 3 || groups < 1 || phases < 1 || shape[0] < 1 || shape[1] < 1 ||
         shape[2] < 1 || shape[0] % groups || shape[2] % phases)

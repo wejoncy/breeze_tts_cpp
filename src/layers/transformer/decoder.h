@@ -35,51 +35,60 @@ class Transformer {
     };
 
   public:
+    enum class Expert { Default, Acoustic };
     TransformerConfig config;
     std::vector<TransformerLayer> layers;
     TensorView final_norm;
     Tensor rope_storage[2];
     TensorView rope[2];
-    Transformer(Weights &weights, const std::string &prefix, TransformerConfig cfg) : config(cfg) {
+    Transformer(Weights &weights, const std::string &prefix, TransformerConfig cfg,
+                Expert expert = Expert::Default, TensorView rotary = {}) : config(cfg) {
+        const bool acoustic = expert == Expert::Acoustic;
+        if (acoustic && cfg.gemma) throw std::invalid_argument("invalid acoustic transformer configuration");
         for (int i = 0; i < cfg.layers; i++) {
             std::string p = prefix + ".layers." + std::to_string(i);
-            weights.validate(p + ".self_attn.q_proj.weight", {cfg.heads * cfg.dim, cfg.hidden},
+            const auto attention = p + (acoustic ? ".nar_self_attn" : ".self_attn");
+            const auto mlp = p + (acoustic ? ".nar_mlp" : ".mlp");
+            const auto q = attention + ".q_proj.weight";
+            const auto k = attention + ".k_proj.weight";
+            const auto v = attention + ".v_proj.weight";
+            const auto gate = mlp + ".gate_proj.weight";
+            const auto up = mlp + ".up_proj.weight";
+            const auto down = mlp + ".down_proj.weight";
+            weights.validate(q, {cfg.heads * cfg.dim, cfg.hidden},
                              cfg.type);
-            weights.validate(p + ".self_attn.k_proj.weight", {cfg.kvheads * cfg.dim, cfg.hidden},
+            weights.validate(k, {cfg.kvheads * cfg.dim, cfg.hidden},
                              cfg.type);
-            weights.validate(p + ".self_attn.v_proj.weight", {cfg.kvheads * cfg.dim, cfg.hidden},
+            weights.validate(v, {cfg.kvheads * cfg.dim, cfg.hidden},
                              cfg.type);
-            weights.validate(p + ".mlp.gate_proj.weight", {cfg.intermediate, cfg.hidden}, cfg.type);
-            weights.validate(p + ".mlp.up_proj.weight", {cfg.intermediate, cfg.hidden}, cfg.type);
-            weights.validate(p + ".mlp.down_proj.weight", {cfg.hidden, cfg.intermediate}, cfg.type);
+            weights.validate(gate, {cfg.intermediate, cfg.hidden}, cfg.type);
+            weights.validate(up, {cfg.intermediate, cfg.hidden}, cfg.type);
+            weights.validate(down, {cfg.hidden, cfg.intermediate}, cfg.type);
             TransformerLayer l;
             l.pre = weights.get(
-                p + (cfg.gemma ? ".pre_self_attn_layernorm.weight" : ".input_layernorm.weight"));
+                p + (acoustic ? ".nar_input_layernorm.weight" :
+                     cfg.gemma ? ".pre_self_attn_layernorm.weight" : ".input_layernorm.weight"));
             l.post = weights.get(p + (cfg.gemma ? ".pre_feedforward_layernorm.weight"
+                                                : acoustic ? ".nar_pre_mlp_layernorm.weight"
                                                 : ".post_attention_layernorm.weight"));
             if (cfg.gemma) {
                 l.attn_norm = weights.get(p + ".post_self_attn_layernorm.weight");
                 l.ffn_norm = weights.get(p + ".post_feedforward_layernorm.weight");
             }
+            const auto derived = acoustic ? p + ".nar" : p;
             if (cfg.quantization != Quantization::None) {
-                l.qkv_quant = weights.quantized(p + ".qkv.quant", {p + ".self_attn.q_proj.weight",
-                                                                   p + ".self_attn.k_proj.weight",
-                                                                   p + ".self_attn.v_proj.weight"});
-                l.gateup_quant = weights.quantized(
-                    p + ".gateup.quant", {p + ".mlp.gate_proj.weight", p + ".mlp.up_proj.weight"});
-                l.down_quant = weights.quantized(p + ".down.quant", {p + ".mlp.down_proj.weight"});
+                l.qkv_quant = weights.quantized(derived + ".qkv.quant", {q, k, v});
+                l.gateup_quant = weights.quantized(derived + ".gateup.quant", {gate, up});
+                l.down_quant = weights.quantized(derived + ".down.quant", {down});
             } else {
-                l.qkv = weights.fused(p + ".qkv", {p + ".self_attn.q_proj.weight",
-                                                   p + ".self_attn.k_proj.weight",
-                                                   p + ".self_attn.v_proj.weight"});
-                l.gateup = weights.fused(p + ".gateup",
-                                         {p + ".mlp.gate_proj.weight", p + ".mlp.up_proj.weight"});
-                l.down = weights.get(p + ".mlp.down_proj.weight");
+                l.qkv = weights.fused(derived + ".qkv", {q, k, v});
+                l.gateup = weights.fused(derived + ".gateup", {gate, up});
+                l.down = weights.get(down);
             }
-            l.out = weights.get(p + ".self_attn.o_proj.weight");
+            l.out = weights.get(attention + ".o_proj.weight");
             if (cfg.qknorm) {
-                l.qn = weights.get(p + ".self_attn.q_norm.weight");
-                l.kn = weights.get(p + ".self_attn.k_norm.weight");
+                l.qn = weights.get(attention + ".q_norm.weight");
+                l.kn = weights.get(attention + ".k_norm.weight");
             }
             if (cfg.layer_scale) {
                 l.attn_scale = weights.get(p + ".self_attn_layer_scale.scale");
@@ -125,6 +134,14 @@ class Transformer {
         if (cfg.max_positions <= 0 ||
             (cfg.gemma && cfg.full_attention.size() != size_t(cfg.layers)))
             throw std::invalid_argument("invalid transformer position or layer configuration");
+        if (rotary.data) {
+            if (cfg.gemma || rotary.rows != cfg.max_positions || rotary.cols != cfg.dim ||
+                rotary.type != cfg.type || rotary.device != weights.device().index() ||
+                !rotary.dense())
+                throw std::invalid_argument("incompatible shared rotary table");
+            rope[0] = rotary;
+            return;
+        }
         for (int i = 0; i < (cfg.gemma ? 2 : 1); i++) {
             rope_storage[i] =
                 Tensor({cfg.max_positions, cfg.dim}, cfg.type, weights.device());
@@ -239,9 +256,10 @@ class Transformer {
                                        quantization_groups(c.quantization));
         };
         if (quantized)
-            ops::quantized_norm(x, {}, layers[0].pre, quant_view(c.hidden), c.eps, c.gemma);
+            ops::quantized_norm(x, {}, layers[0].pre, quant_view(c.hidden), c.eps, c.gemma, {},
+                                c.round_rms_inverse);
         else
-            ops::norm(x, layers[0].pre, norm, c.eps, c.gemma);
+            ops::norm(x, layers[0].pre, norm, c.eps, c.gemma, {}, c.round_rms_inverse);
         for (int i = 0; i < c.layers; i++) {
             const auto &l = layers[i];
             if (quantized)
@@ -261,7 +279,7 @@ class Transformer {
             bool full = c.gemma && c.full_attention[i];
             ops::write_qkv(proj, q, k, v, positions, batch, time, slot, s.capacity, c.heads, c.kvheads,
                     c.dim, l.qn, l.kn, c.eps, c.gemma, rope[full ? 1 : 0], fixed_position, packed,
-                    cache);
+                    cache, {}, c.round_rms_inverse);
             ops::attention(q, k, v, a, positions, batch, time, slot, s.capacity, c.heads, c.kvheads,
                           c.dim, c.causal, full ? 0 : c.window, fixed_position, packed, cache);
             ops::matmul(a, l.out, u);
@@ -269,12 +287,13 @@ class Transformer {
                 ops::norm(u, l.attn_norm, u, c.eps, true);
             if (quantized) {
                 ops::quantized_norm(x, u, l.post, quant_view(c.hidden), c.eps, c.gemma,
-                                     l.attn_scale);
+                                     l.attn_scale, c.round_rms_inverse);
                 ops::matmul(quant_view(c.hidden), l.gateup_quant, gu);
                 ops::quantized_gated(gu, quant_view(c.intermediate), c.gemma ? 1 : 0);
                 ops::matmul(quant_view(c.intermediate), l.down_quant, u);
             } else {
-                ops::residual_norm(x, u, l.post, norm, c.eps, l.attn_scale, c.gemma);
+                ops::residual_norm(x, u, l.post, norm, c.eps, l.attn_scale, c.gemma,
+                                   c.round_rms_inverse);
                 ops::matmul(norm, l.gateup, gu);
                 ops::gated_activation(gu, g, c.gemma ? 1 : 0);
                 ops::matmul(g, l.down, u);
@@ -282,18 +301,21 @@ class Transformer {
             if (c.gemma)
                 ops::norm(u, l.ffn_norm, u, c.eps, true);
             if (i + 1 == c.layers && final_last.data && packed)
-                ops::residual_norm_last(x, u, final_norm, final_last, packed->cu_seqlens + 1, c.eps);
+                ops::residual_norm_last(x, u, final_norm, final_last, packed->cu_seqlens + 1,
+                                        c.eps, c.round_rms_inverse);
             else if (i + 1 == c.layers && final_last.data && final_last.rows == x.rows)
-                ops::residual_norm(x, u, final_norm, final_last, c.eps, l.mlp_scale, c.gemma);
+                ops::residual_norm(x, u, final_norm, final_last, c.eps, l.mlp_scale, c.gemma,
+                                   c.round_rms_inverse);
             else if (i + 1 == c.layers && final_last.data)
                 ops::residual_norm(x.slice(n - 1), u.slice(n - 1), final_norm, final_last, c.eps,
-                                  l.mlp_scale, c.gemma);
+                                  l.mlp_scale, c.gemma, c.round_rms_inverse);
             else if (quantized && i + 1 < c.layers)
                 ops::quantized_norm(x, u, layers[i + 1].pre, quant_view(c.hidden), c.eps, c.gemma,
-                                     l.mlp_scale);
+                                     l.mlp_scale, c.round_rms_inverse);
             else
                 ops::residual_norm(x, u, i + 1 < c.layers ? layers[i + 1].pre : final_norm,
-                                  i + 1 < c.layers ? norm : x, c.eps, l.mlp_scale, c.gemma);
+                                  i + 1 < c.layers ? norm : x, c.eps, l.mlp_scale, c.gemma,
+                                  c.round_rms_inverse);
         }
     }
 };

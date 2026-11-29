@@ -35,6 +35,9 @@ if(TTS_USE_OPENCL AND TTS_ENABLE_GPT_SOVITS)
 endif()
 include(cmake/Dependencies.cmake)
 corrosion_import_crate(MANIFEST_PATH tokenizer/Cargo.toml LOCKED)
+if(TTS_USE_CUDA)
+  corrosion_set_features(tts_hf_tokenizer FEATURES yue2)
+endif()
 add_library(tts SHARED
   bindings/c_api.cpp
   src/ops/tensor.cpp
@@ -79,6 +82,10 @@ set(TTS_BACKEND_LIBS "")
 if(TTS_USE_CUDA)
   target_sources(tts PRIVATE
     src/ops/kernels/tensor_kernels.cu
+    src/models/yue2/inputs.cpp
+    src/models/yue2/model.cpp
+    src/models/yue2/acoustic.cpp
+    src/models/yue2/vae.cpp
     src/ops/cuda/lt_linear.cpp
     src/ops/cuda/grouped_linear.cpp
     src/ops/cuda/execution_context.cpp
@@ -89,6 +96,7 @@ if(TTS_USE_CUDA)
     src/ops/convolution.cpp
     src/runtime/cuda_context.cpp
     src/runtime/cuda_graph_runner.cpp
+    src/ops/kernels/sequence/sequence_conditioning.cu
     src/ops/kernels/sequence/sequence_pointwise.cu
     src/ops/kernels/sequence/sequence_norm.cu
     src/ops/kernels/attention/flash_attention.cu

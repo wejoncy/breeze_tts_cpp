@@ -1,5 +1,8 @@
 #pragma once
 #include "inputs/token_inputs.h"
+#if TTS_BACKEND_CUDA
+#include "models/yue2/model.h"
+#endif
 #if TTS_ENABLE_GPT_SOVITS
 #include "inputs/phoneme_inputs.h"
 #endif
@@ -23,6 +26,9 @@ struct RunnerResources;
 using ModelInputs = std::variant<std::unique_ptr<TokenInputs>
 #if TTS_ENABLE_GPT_SOVITS
     , std::unique_ptr<PhonemeInputs>
+#endif
+#if TTS_BACKEND_CUDA
+    , std::unique_ptr<yue2::Inputs>
 #endif
 >;
 struct ModelComponents {

@@ -198,7 +198,7 @@ bool ops::matmul_qkv(TensorView x, TensorView w, const QkvProjectionOutput &o) {
 }
 template <class T>
 __global__ void norm_kernel(const T *x, const T *w, const T *bias, T *y, int cols, float eps,
-                            bool gemma) {
+                            bool gemma, bool round_inverse) {
     int row = blockIdx.x;
     float ss = 0, mean = 0;
     for (int c = threadIdx.x; c < cols; c += blockDim.x) {
@@ -213,7 +213,7 @@ __global__ void norm_kernel(const T *x, const T *w, const T *bias, T *y, int col
     __syncthreads();
     sum = block_sum(ss);
     if (!threadIdx.x)
-        inv = rsqrtf(fmaxf(sum / cols - mu * mu, 0.f) + eps);
+        inv = rms_inverse<T>(fmaxf(sum / cols - mu * mu, 0.f), eps, round_inverse);
     __syncthreads();
     for (int c = threadIdx.x; c < cols; c += blockDim.x) {
         float z = (f(x[size_t(row) * cols + c]) - mu) * inv;
@@ -225,7 +225,7 @@ __global__ void norm_kernel(const T *x, const T *w, const T *bias, T *y, int col
 }
 template <class T, bool ADD>
 __global__ void rms_kernel(T *x, const T *update, const T *w, T *out, const T *scale, int cols,
-                           float eps, bool gemma) {
+                           float eps, bool gemma, bool round_inverse) {
     __shared__ float sums[8];
     int row = blockIdx.x;
     float ss = 0;
@@ -254,7 +254,7 @@ __global__ void rms_kernel(T *x, const T *update, const T *w, T *out, const T *s
 #pragma unroll
     for (int j = 0; j < 8; j++)
         total += sums[j];
-    float inv = rsqrtf(total / cols + eps);
+    const float inv = rms_inverse<T>(total / cols, eps, round_inverse);
 #pragma unroll
     for (int j = 0; j < 8; j++) {
         int c = threadIdx.x + j * 256;
@@ -268,7 +268,8 @@ __global__ void rms_kernel(T *x, const T *update, const T *w, T *out, const T *s
 }
 template <int WIDTH, bool ADD>
 __global__ void rms_bf16_kernel(bf16 *x, const bf16 *update, const bf16 *w, bf16 *out,
-                                const bf16 *scale, float eps, bool gemma, const int *ends) {
+                                const bf16 *scale, float eps, bool gemma, bool round_inverse,
+                                const int *ends) {
     constexpr int THREADS = WIDTH == 2048 ? 256 : 128, ITEMS = (WIDTH / 2 + THREADS - 1) / THREADS;
     __shared__ float sums[THREADS / 32];
     int row = ends ? ends[blockIdx.x] - 1 : blockIdx.x;
@@ -309,7 +310,7 @@ __global__ void rms_bf16_kernel(bf16 *x, const bf16 *update, const bf16 *w, bf16
 #pragma unroll
     for (int j = 0; j < THREADS / 32; j++)
         total += sums[j];
-    float inv = rsqrtf(total / WIDTH + eps);
+    const float inv = rms_inverse<bf16>(total / WIDTH, eps, round_inverse);
 #pragma unroll
     for (int j = 0; j < ITEMS; j++) {
         int c = threadIdx.x + j * THREADS;
@@ -328,7 +329,7 @@ __global__ void rms_bf16_kernel(bf16 *x, const bf16 *update, const bf16 *w, bf16
 }
 template <bool ADD>
 static bool fast_rms(cudaStream_t stream, TensorView x, TensorView u, TensorView w,
-                     TensorView out, TensorView scale, float eps, bool gemma,
+                     TensorView out, TensorView scale, float eps, bool gemma, bool round_inverse,
                      const int *ends = nullptr) {
     if (x.type != Type::BF16)
         return false;
@@ -336,7 +337,7 @@ static bool fast_rms(cudaStream_t stream, TensorView x, TensorView u, TensorView
     case N: {                                                                                      \
         rms_bf16_kernel<N, ADD><<<(ends ? out.rows : x.rows), T, 0, stream>>>(                        \
             x.ptr<bf16>(), u.ptr<bf16>(), w.ptr<bf16>(), out.ptr<bf16>(), scale.ptr<bf16>(),           \
-            eps, gemma, ends);                                                                     \
+            eps, gemma, round_inverse, ends);                                                      \
         return true;                                                                               \
     }
     switch (x.cols) {
@@ -353,7 +354,7 @@ static void check_float_storage(TensorView source, std::initializer_list<TensorV
 }
 
 void ops::norm(TensorView x, TensorView w, TensorView y, float eps, bool gemma,
-                   TensorView bias) {
+                   TensorView bias, bool round_inverse) {
     auto &cuda = execution_context(x);
     const auto stream = cuda.stream;
     check_float_storage(x, {w, y, bias});
@@ -361,41 +362,41 @@ void ops::norm(TensorView x, TensorView w, TensorView y, float eps, bool gemma,
         x.type != y.type || w.numel() != size_t(x.cols) || w.type != x.type ||
         (bias.data && (!bias.dense() || bias.numel() != size_t(x.cols))))
         throw std::invalid_argument("norm shape/dtype/layout mismatch");
-    if (!bias.data && fast_rms<false>(stream, x, {}, w, y, {}, eps, gemma))
+    if (!bias.data && fast_rms<false>(stream, x, {}, w, y, {}, eps, gemma, round_inverse))
         return;
     cuda_kernels::dispatch_storage(x.type, [&](auto storage) {
         using T = decltype(storage);
         if (!bias.data && x.cols <= 2048)
             rms_kernel<T, false><<<x.rows, 256, 0, stream>>>(
-                x.ptr<T>(), nullptr, w.ptr<T>(), y.ptr<T>(), nullptr, x.cols, eps, gemma);
+                x.ptr<T>(), nullptr, w.ptr<T>(), y.ptr<T>(), nullptr, x.cols, eps, gemma, round_inverse);
         else
             norm_kernel<<<x.rows, 256, 0, stream>>>(x.ptr<T>(), w.ptr<T>(), bias.ptr<T>(),
-                                                   y.ptr<T>(), x.cols, eps, gemma);
+                                                   y.ptr<T>(), x.cols, eps, gemma, round_inverse);
     });
 }
 void ops::residual_norm(TensorView x, TensorView update, TensorView w, TensorView out,
-                            float eps, TensorView scale, bool gemma) {
+                            float eps, TensorView scale, bool gemma, bool round_inverse) {
     auto &cuda = execution_context(x);
     const auto stream = cuda.stream;
     check_float_storage(x, {update, w, out, scale});
-    if (fast_rms<true>(stream, x, update, w, out, scale, eps, gemma))
+    if (fast_rms<true>(stream, x, update, w, out, scale, eps, gemma, round_inverse))
         return;
     if (x.cols > 2048)
         throw std::runtime_error("fused RMS width exceeds 2048");
     cuda_kernels::dispatch_storage(x.type, [&](auto storage) {
         using T = decltype(storage);
         rms_kernel<T, true><<<x.rows, 256, 0, stream>>>(x.ptr<T>(), update.ptr<T>(),
-            w.ptr<T>(), out.ptr<T>(), scale.ptr<T>(), x.cols, eps, gemma);
+            w.ptr<T>(), out.ptr<T>(), scale.ptr<T>(), x.cols, eps, gemma, round_inverse);
     });
 }
 void ops::residual_norm_last(TensorView x, TensorView u, TensorView w, TensorView out,
-                                 const int *ends, float eps) {
+                                 const int *ends, float eps, bool round_inverse) {
     auto &cuda = execution_context(x);
     const auto stream = cuda.stream;
     check_float_storage(x, {u, w, out});
     if (x.type != Type::BF16)
         throw std::invalid_argument("packed final norm requires BF16 storage");
-    if (!fast_rms<true>(stream, x, u, w, out, {}, eps, false, ends))
+    if (!fast_rms<true>(stream, x, u, w, out, {}, eps, false, round_inverse, ends))
         throw std::runtime_error("unsupported packed final norm");
 }
 template <class T>
@@ -538,7 +539,7 @@ __global__ void qkv_kernel(const T *in, T *q, T *ck, T *cv, const int *positions
                            int slot, int cap, int nh, int nk, int dim, const T *qn, const T *kn,
                            float eps, bool gemma, const T *rope, int fixed_position,
                            const int *row_batch, const int *row_position, CacheLayout cache,
-                           const T *bias, int input_stride, int query_stride) {
+                           const T *bias, int input_stride, int query_stride, bool round_inverse) {
     int row = blockIdx.x, h = blockIdx.y, t = row_position ? row_position[row] : row % time,
         b = row_batch ? row_batch[row] : row / time,
         p = row_position ? t : 0;
@@ -582,7 +583,7 @@ __global__ void qkv_kernel(const T *in, T *q, T *ck, T *cv, const int *positions
     }
     float sum = block_sum(ss);
     if (!threadIdx.x)
-        inv = norm ? rsqrtf(sum / dim + eps) : 1;
+        inv = norm ? rms_inverse<T>(sum / dim, eps, round_inverse) : 1.f;
     __syncthreads();
     for (int d = threadIdx.x; d < dim / 2; d += blockDim.x) {
         float a = f(src[d]), z = f(src[d + dim / 2]);
@@ -623,18 +624,19 @@ static void launch_qkv(cudaStream_t stream, TensorView in, TensorView q, TensorV
                        const int *pos, int batch, int time, int slot, int cap, int nh, int nk,
                        int dim, TensorView qn, TensorView kn, float eps, bool gemma,
                        TensorView rope, int fixed_position, const SequenceLayout *packed,
-                       CacheLayout cache, TensorView bias) {
+                       CacheLayout cache, TensorView bias, bool round_inverse) {
     dim3 grid(packed ? packed->rows : batch * time, nh + nk);
     qkv_kernel<T, Mode><<<grid, 128, 0, stream>>>(
         in.ptr<T>(), q.ptr<T>(), k.ptr<T>(), v.ptr<T>(), pos, time, slot, cap, nh, nk, dim,
         qn.ptr<T>(), kn.ptr<T>(), eps, gemma, rope.ptr<T>(), fixed_position,
         packed ? packed->row_batch : nullptr, packed ? packed->row_position : nullptr, cache,
-        bias.ptr<T>(), in.ld(), q.ld());
+        bias.ptr<T>(), in.ld(), q.ld(), round_inverse);
 }
 void ops::write_qkv(TensorView in, TensorView q, TensorView k, TensorView v, const int *pos,
                   int batch, int time, int slot, int cap, int nh, int nk, int dim, TensorView qn,
                   TensorView kn, float eps, bool gemma, TensorView rope, int fixed_position,
-                  const SequenceLayout *packed, CacheLayout cache, TensorView bias) {
+                  const SequenceLayout *packed, CacheLayout cache, TensorView bias,
+                  bool round_inverse) {
     auto &cuda = execution_context(in);
     const auto stream = cuda.stream;
     check_float_storage(in, {qn, kn, rope});
@@ -649,7 +651,7 @@ void ops::write_qkv(TensorView in, TensorView q, TensorView k, TensorView v, con
     auto launch = [&](auto type, auto mode) {
         launch_qkv<decltype(type), decltype(mode)::value>(
             stream, in, q, k, v, pos, batch, time, slot, cap, nh, nk, dim, qn, kn, eps, gemma, rope,
-            fixed_position, packed, cache, bias);
+            fixed_position, packed, cache, bias, round_inverse);
     };
     auto dispatch = [&](auto type) {
         if (cache.block_table || cache.key_pages)
@@ -825,6 +827,15 @@ void ops::attention(TensorView q, TensorView k, TensorView v, TensorView out, co
         decode_attention( q, k, v, out, cuda.attention_lse.ptr<float>(), pos, batch, nh, nk, cache);
         return;
     }
+    // Noncausal suffix queries attend to the cached prefix and the entire suffix.
+    if (q.type == Type::BF16 && !causal && !window && dim == 128 && fixed_position > 0 &&
+        !pos && !packed && !cache.block_table && !cache.key_pages && !cache.sequences && !cache.ring) {
+        if (size_t(batch) * time * nh * sizeof(float) > cuda.attention_lse.size())
+            throw std::runtime_error("FlashAttention workspace bounds");
+        prefill_attention(q, k, v, out, cuda.attention_lse.ptr<float>(), batch, time, slot, cap,
+                          nh, nk, dim, false, 0, nullptr, {}, fixed_position + time);
+        return;
+    }
     if (q.type == Type::BF16 && (time >= 64 || packed) && fixed_position == 0 &&
         ((dim == 128 && causal) || (dim == 256 && !causal))) {
         if (size_t(batch) * time * nh * sizeof(float) > cuda.attention_lse.size())
@@ -879,5 +890,41 @@ void ops::advance_positions(TensorView anchor, int *p, int n, int v, const Cache
         increment_sequences_kernel<<<(n + 255) / 256, 256, 0, stream>>>(sequences, n);
     else
         increment_kernel<<<(n + 255) / 256, 256, 0, stream>>>(p, n, v);
+}
+
+namespace {
+__global__ void append_offset_kernel(const int *input, int *output, int count, int offset, int last) {
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index <= count)
+        output[index] = index == count ? last : input[index] + offset;
+}
+
+__global__ void widen_bf16_kernel(const bf16 *input, float *output, int count) {
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < count) output[index] = f(input[index]);
+}
+} // namespace
+
+void ops::append_offset_i32(TensorView input, TensorView output, int offset, int last) {
+    if (input.type != Type::I32 || output.type != Type::I32 || input.cols != 1 ||
+        output.cols != 1 || int64_t(input.rows) + 1 != output.rows || !input.dense() || !output.dense())
+        throw std::invalid_argument("invalid offset and append tensor layout");
+    const auto stream = execution_context(input, {output}).stream;
+    append_offset_kernel<<<(size_t(output.rows) + 255) / 256, 256, 0, stream>>>(
+        input.ptr<int>(), output.ptr<int>(), input.rows, offset, last);
+    CUDA(cudaGetLastError());
+}
+
+void ops::widen_bf16(TensorView input, TensorView output) {
+    const auto count = input.numel();
+    if (input.type != Type::BF16 || output.type != Type::F32 ||
+        input.rows != output.rows || input.cols != output.cols || !input.dense() || !output.dense() ||
+        count > INT32_MAX)
+        throw std::invalid_argument("invalid BF16 to F32 tensor layout");
+    if (!count) return;
+    const auto stream = execution_context(input, {output}).stream;
+    widen_bf16_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
+        input.ptr<bf16>(), output.ptr<float>(), int(count));
+    CUDA(cudaGetLastError());
 }
 } // namespace tts

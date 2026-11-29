@@ -2,6 +2,14 @@
 #include "execution/input_plan.h"
 
 namespace tts {
+struct MusicScore final : ReferenceFeatures {
+    std::string abc, mode;
+    std::shared_ptr<TokenStream> result;
+
+    MusicScore(std::string abc, std::string mode, std::shared_ptr<TokenStream> result = {})
+        : abc(std::move(abc)), mode(std::move(mode)), result(std::move(result)) {}
+};
+
 // CPU-owned continuation. Engine transfers GPU tasks by ownership.
 class RequestPreparation {
   public:
