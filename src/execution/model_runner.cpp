@@ -320,7 +320,7 @@ struct ModelRunner::Impl {
             context.allow_replay = replay;
             context.executor = &runtime.execution.graphs();
             context.dispatch = [](void *executor, const ForwardCall &call, bool capture) {
-                auto &graphs = *static_cast<CUDAGraphRunner *>(executor);
+                auto &graphs = *static_cast<GraphRunner *>(executor);
                 return capture ? graphs.capture(call) : graphs.run(call);
             };
         }
@@ -596,7 +596,7 @@ struct ModelRunner::Impl {
             input.input.owners.push_back(values);
         }
         for (const auto &description : programs)
-            if (!description.history.empty()) state.data.history(description.history).reset(runtime.memory.stream);
+            if (!description.history.empty()) state.data.history(description.history).reset(runtime.memory);
         state.generated = state.rendered = state.audio_rendered = state.windows = 0;
         state.segment_start_frames = state.emitted_frames;
         const double now = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
@@ -1395,7 +1395,7 @@ std::shared_ptr<ModelRunner::AudioDecodeCache> ModelRunner::prepare_codes(const 
     Tensor::Scope allocation_scope(*result->arena);
     result->history = std::make_unique<SequenceState>(specification);
     auto &history = *result->history;
-    history.reset(implementation.runtime.memory.stream);
+    history.reset(implementation.runtime.memory);
     result->token = Buffer(size_t(format.codebooks) * sizeof(int));
     result->pointer = Buffer(sizeof(int *));
     result->cache = Buffer(sizeof(CacheSequence));

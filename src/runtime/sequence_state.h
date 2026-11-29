@@ -16,11 +16,11 @@ struct SequenceState {
         for (auto bytes : spec.history_bytes)
             history.emplace_back(bytes);
     }
-    void reset(cudaStream_t stream) {
-        CUDA(cudaMemsetAsync(position.data(), 0, position.size(), stream));
+    void reset(DeviceContext &memory) {
+        memory.zero(position);
         for (auto &buffer : history)
             if (buffer.size())
-                CUDA(cudaMemsetAsync(buffer.data(), 0, buffer.size(), stream));
+                memory.zero(buffer);
     }
 };
 } // namespace tts

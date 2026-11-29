@@ -66,6 +66,7 @@ void matmul(RowScaledView input, RowScaledView weight, TensorView output) {
         .quantization->linear(input, weight, output);
 }
 void synchronize(int device) { if (device >= 0) execution_context(device).memory.sync(); }
+void seal_weights(int) {}
 void quantize_rows(TensorView input, RowScaledView output) {
     output.validate();
     if ((input.type != Type::BF16 && input.type != Type::F16) ||

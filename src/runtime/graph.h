@@ -1,8 +1,10 @@
 #pragma once
+#if TTS_BACKEND_CUDA
 #include <cuda_runtime_api.h>
+#include "ops/cuda/cuda_check.h"
+#endif
 #include <chrono>
 #include <cstddef>
-#include "ops/cuda/cuda_check.h"
 #include <stdexcept>
 
 namespace tts {
@@ -18,6 +20,7 @@ class GraphCaptureProgress {
     GraphCaptureProgress(const char *name, size_t total);
     void advance();
 };
+#if TTS_BACKEND_CUDA
 struct Graph {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t executable = nullptr;
@@ -39,4 +42,5 @@ struct Graph {
     }
     void run(cudaStream_t stream) const;
 };
+#endif
 } // namespace tts

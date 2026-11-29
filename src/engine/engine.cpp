@@ -18,6 +18,21 @@
 namespace tts {
 constexpr double bytes_per_mib = 1024.0 * 1024.0;
 struct Engine::Impl {
+    // Enforces that at most one Engine instance exists at a time without making Engine static/global.
+    // Declared first so acquisition happens before any model/device allocation and release happens last.
+    struct InstanceGuard {
+        static std::atomic<bool> &active() noexcept {
+            static std::atomic<bool> flag{false};
+            return flag;
+        }
+        InstanceGuard() {
+            if (active().exchange(true, std::memory_order_acq_rel))
+                throw std::logic_error("only one Engine instance may exist at a time");
+        }
+        ~InstanceGuard() noexcept { active().store(false, std::memory_order_release); }
+        InstanceGuard(const InstanceGuard &) = delete;
+        InstanceGuard &operator=(const InstanceGuard &) = delete;
+    } instance_guard;
     std::unique_ptr<ModelRuntime> model;
     ModelInputs inputs;
     int max_batch;

@@ -49,15 +49,18 @@ function(tts_fetch_dependencies)
   set(CORROSION_DEV_MODE OFF)
   set(BUILD_SHARED_LIBS OFF)
   set(BUILD_PROGRAMS OFF)
-  FetchContent_MakeAvailable(json spdlog corrosion cutlass flash_attention)
-
-  if(MSVC)
-    include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Spdlog.cmake")
+  if(TTS_USE_CUDA)
+    FetchContent_MakeAvailable(json spdlog corrosion cutlass flash_attention)
+    if(MSVC)
+      include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Spdlog.cmake")
+    endif()
+    add_library(tts_cutlass INTERFACE)
+    target_include_directories(tts_cutlass SYSTEM INTERFACE "${cutlass_SOURCE_DIR}/include")
+    include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/FlashAttention.cmake")
+  else()
+    FetchContent_MakeAvailable(json spdlog corrosion)
   endif()
 
-  add_library(tts_cutlass INTERFACE)
-  target_include_directories(tts_cutlass SYSTEM INTERFACE "${cutlass_SOURCE_DIR}/include")
-  include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/FlashAttention.cmake")
   include(GNUInstallDirs)
   include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Audio.cmake")
   if(TTS_ENABLE_GPT_SOVITS)
@@ -66,9 +69,13 @@ function(tts_fetch_dependencies)
 
   install(FILES "${json_SOURCE_DIR}/LICENSE.MIT"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/tts.cpp/json")
-  install(FILES "${cutlass_SOURCE_DIR}/LICENSE.txt"
-    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/tts.cpp/cutlass")
-  foreach(name IN ITEMS spdlog corrosion flash_attention)
+  if(TTS_USE_CUDA)
+    install(FILES "${cutlass_SOURCE_DIR}/LICENSE.txt"
+      DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/tts.cpp/cutlass")
+    install(FILES "${flash_attention_SOURCE_DIR}/LICENSE"
+      DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/tts.cpp/flash_attention")
+  endif()
+  foreach(name IN ITEMS spdlog corrosion)
     install(FILES "${${name}_SOURCE_DIR}/LICENSE"
       DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/tts.cpp/${name}")
   endforeach()
