@@ -96,6 +96,7 @@ void Weights::seal() {
     // The model factory has submitted derived projections after load(). Keep
     // checkpoint mappings and packed CPU uploads alive through their completion.
     ops::synchronize(device_.index());
+    ops::seal_weights(device_.index());
     uploads_.clear();
     files_ = SafeTensors{};
     phase_ = Phase::Sealed;

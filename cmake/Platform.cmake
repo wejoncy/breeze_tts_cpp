@@ -23,9 +23,13 @@ if(MSVC)
   endif()
   add_compile_definitions(_USE_MATH_DEFINES)
   # CUDA 13/CCCL requires the conforming MSVC preprocessor.
-  add_compile_options(
-    "$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8;/Zc:__cplusplus;/Zc:preprocessor;/bigobj>"
-    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:__cplusplus,/Zc:preprocessor,/bigobj>")
+  if(TTS_USE_CUDA)
+    add_compile_options(
+      "$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8;/Zc:__cplusplus;/Zc:preprocessor;/bigobj>"
+      "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:__cplusplus,/Zc:preprocessor,/bigobj>")
+  else()
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8;/Zc:__cplusplus;/Zc:preprocessor;/bigobj>")
+  endif()
 endif()
 set(TTS_RUNTIME_DIRECTORIES "" CACHE STRING "Additional dependency DLL directories")
 if(WIN32)

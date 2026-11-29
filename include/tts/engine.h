@@ -20,6 +20,8 @@ class Engine {
     ~Engine();
     Engine(const Engine &) = delete;
     Engine &operator=(const Engine &) = delete;
+    Engine(Engine &&) = delete;
+    Engine &operator=(Engine &&) = delete;
     // Construction loads resources only. Start the engine execution loop explicitly.
     // The owner serializes lifecycle calls and stops ingress before shutdown.
     // Repeated starts while running are harmless; shutdown is terminal.

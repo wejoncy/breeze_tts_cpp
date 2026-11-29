@@ -1,5 +1,9 @@
 #include "execution/input_staging.h"
+#if TTS_BACKEND_CUDA
 #include "runtime/cuda_context.h"
+#elif TTS_BACKEND_OPENCL
+#include "runtime/opencl_context.h"
+#endif
 #include <algorithm>
 
 namespace tts {

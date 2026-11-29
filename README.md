@@ -18,6 +18,15 @@ cmake -S . -B build -DTTS_BUILD_PYTHON=OFF
 cmake --build build --config Release --parallel
 ```
 
+To build the cross-vendor OpenCL GPU backend (Intel Arc/UHD, AMD Radeon,
+Qualcomm Adreno; dynamically loads `OpenCL.dll`/`libOpenCL.so` with Intel USM
+or standard OpenCL 2.0/3.0 SVM), configure with `-DTTS_BACKEND=OPENCL`:
+
+```sh
+cmake -S . -B build-opencl -DTTS_BACKEND=OPENCL -DTTS_ENABLE_GPT_SOVITS=OFF -DTTS_BUILD_PYTHON=OFF
+cmake --build build-opencl --config Release --parallel
+```
+
 For a Breeze-only build, add `-DTTS_ENABLE_GPT_SOVITS=OFF`. This excludes
 GPT-SoVITS and its auxiliary models, phoneme frontend, cppjieba, fastText,
 Open JTalk/MeCab-Ko and cuFFT. Breeze voice cloning and streaming remain available.

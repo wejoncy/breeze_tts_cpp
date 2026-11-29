@@ -12,7 +12,7 @@ ModelComponents breeze_model(DeviceContext &memory, const ModelLoader &loader,
                              const ModelOptions &options) {
     ModelComponents parts;
     parts.parameters =
-        std::make_unique<Weights>(Device::cuda(memory.device), options.quantization,
+        std::make_unique<Weights>(Device::accelerator(memory.device), options.quantization,
                                   loader.open({{"", ""}, {"audio_tokenizer", "codec."}},
                                               {"tokenizer.json", "audio_tokenizer/config.json"}));
     auto model = std::make_unique<breeze::Model>(

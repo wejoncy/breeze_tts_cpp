@@ -1,10 +1,15 @@
 #include "core/tensor_storage.h"
 #include "ops/storage.h"
+#if TTS_BACKEND_CUDA
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include "runtime/cuda_context.h"
+#elif TTS_BACKEND_OPENCL
+#include "runtime/opencl_context.h"
+#include "ops/opencl/float_convert.h"
+#endif
 #include "core/allocator.h"
 #include <utility>
-#include "runtime/cuda_context.h"
 #include <cstdlib>
 #include <cstring>
 
@@ -217,9 +222,36 @@ void Tensor::synchronize() const {
 } // namespace tts
 
 namespace tts::ops {
+namespace {
+inline float load_host_float(TensorView src, size_t idx) noexcept {
+    if (src.type == Type::F32) return src.ptr<float>()[idx];
+#if TTS_BACKEND_CUDA
+    return src.type == Type::F16 ? float(src.ptr<__half>()[idx]) : float(src.ptr<__nv_bfloat16>()[idx]);
+#else
+    return src.type == Type::F16 ? opencl::f16_to_f32(src.ptr<uint16_t>()[idx])
+                                 : opencl::bf16_to_f32(src.ptr<uint16_t>()[idx]);
+#endif
+}
+inline void store_host_float(TensorView dst, size_t idx, float value) noexcept {
+    if (dst.type == Type::F32) { dst.ptr<float>()[idx] = value; return; }
+#if TTS_BACKEND_CUDA
+    if (dst.type == Type::F16) dst.ptr<__half>()[idx] = __float2half_rn(value);
+    else dst.ptr<__nv_bfloat16>()[idx] = __float2bfloat16_rn(value);
+#else
+    if (dst.type == Type::F16) dst.ptr<uint16_t>()[idx] = opencl::f32_to_f16(value);
+    else dst.ptr<uint16_t>()[idx] = opencl::f32_to_bf16(value);
+#endif
+}
+} // namespace
+
 float rounded(float value, Type type) {
+#if TTS_BACKEND_CUDA
     if (type == Type::F16) return float(__float2half_rn(value));
     if (type == Type::BF16) return float(__float2bfloat16_rn(value));
+#else
+    if (type == Type::F16) return opencl::f16_to_f32(opencl::f32_to_f16(value));
+    if (type == Type::BF16) return opencl::bf16_to_f32(opencl::f32_to_bf16(value));
+#endif
     if (type == Type::F32) return value;
     throw std::invalid_argument("host conversion requires floating point");
 }
@@ -235,13 +267,7 @@ void convert_host(TensorView source, TensorView destination) {
         if (source.size()) std::memmove(destination.data, source.data, source.size());
         return;
     }
-    for (size_t element = 0; element < source.numel(); ++element) {
-        const float value = source.type == Type::F32 ? source.ptr<float>()[element]
-            : source.type == Type::F16 ? float(source.ptr<__half>()[element])
-                                      : float(source.ptr<__nv_bfloat16>()[element]);
-        if (destination.type == Type::F32) destination.ptr<float>()[element] = value;
-        else if (destination.type == Type::F16) destination.ptr<__half>()[element] = __float2half_rn(value);
-        else destination.ptr<__nv_bfloat16>()[element] = __float2bfloat16_rn(value);
-    }
+    for (size_t element = 0; element < source.numel(); ++element)
+        store_host_float(destination, element, load_host_float(source, element));
 }
 } // namespace tts::ops
