@@ -82,9 +82,14 @@ std::vector<float> read_audio(const void *data, size_t bytes, size_t limit, int 
         info.samplerate > 768000 || double(info.frames) * output_rate / info.samplerate > limit)
         throw std::invalid_argument("invalid or overlong reference audio");
     std::vector<float> input(size_t(info.frames) * info.channels);
-    if (sf_readf_float(file.get(), input.data(), info.frames) != info.frames)
+    sf_count_t got = sf_readf_float(file.get(), input.data(), info.frames);
+    if (got < 1)
         throw std::invalid_argument("truncated reference audio");
-    return resample_audio(input.data(), info.frames, info.samplerate, info.channels, limit,
+    // MP3 and other encoded formats report an estimated frame count in SF_INFO::frames
+    // (mpg123_length), so a valid stream can decode slightly fewer frames than declared.
+    if (got != info.frames)
+        input.resize(size_t(got) * info.channels);
+    return resample_audio(input.data(), size_t(got), info.samplerate, info.channels, limit,
                           output_rate);
 }
 std::vector<float> read_audio_file(const std::string &path, size_t limit, int output_rate) {
